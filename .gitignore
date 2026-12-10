@@ -48,3 +48,7 @@ velocity.log
 
 # Misc
 certs/
+
+src/main/resources/secrets.properties
+.env
+output/
