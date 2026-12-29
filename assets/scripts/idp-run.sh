@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Send a file to the published IDP document action.
 # A PDF is split into pages, each page is sent to IDP, and consecutive pages with
-# the same sales order number are saved together as one PDF in output/.
-# Usage: scripts/idp-run.sh "samples/Internal Docs.pdf"
+# the same sales order number are saved together as one PDF in assets/output/.
+# Usage: assets/scripts/idp-run.sh "assets/samples/Internal Docs.pdf"
 set -euo pipefail
 
 BASE="https://idp-rt.eu-central-1.eu1.anypoint.mulesoft.com/api/v1/organizations/e4352f2d-9759-4055-930e-8a13244d0f45/actions/b80ef250-50bb-4e55-88e1-4eabc9596c67/versions/1.0.0/executions"
 TOKEN_URL="https://eu1.anypoint.mulesoft.com/accounts/api/v2/oauth2/token"
-ENV_FILE="$(dirname "$0")/../.env"
+ENV_FILE="$(dirname "$0")/../../.env"
 
 file="${1:?Usage: $0 <file>}"
 [[ -f $file ]] || { echo "File not found: $file" >&2; exit 1; }

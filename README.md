@@ -54,7 +54,7 @@ Settings are in `src/main/resources/config.properties`.
 | `idp.pollIntervalMillis`, `idp.pollMaxRetries` | How long to wait for a result |
 | `idp.maxConcurrency` | Pages processed at the same time |
 
-The API specification for the action is in `assets/`.
+The API specification for the action is in `assets/idp/`.
 
 ## Output
 
@@ -72,10 +72,23 @@ The API specification for the action is in `assets/`.
 - If one page fails, the whole file goes to `failed`, and running it again sends every page again.
 - SharePoint intake is not wired in yet. The local folder stands in for it.
 
+## Folder layout
+
+| Folder | Contents |
+| --- | --- |
+| `src/` | Mule flows, Java helper and settings |
+| `exchange-docs/` | Anypoint Exchange documentation page |
+| `assets/idp/` | IDP API specification |
+| `assets/samples/` | Sample PDFs |
+| `assets/scripts/` | Command line tools |
+| `assets/certs/` | SharePoint certificate and keystore (ignored by git) |
+| `assets/output/` | Script output (ignored by git) |
+| `assets/local/` | Personal notes and scratch files (ignored by git) |
+
 ## Command line script
 
-`scripts/idp-run.sh` sends a single file to IDP without Mule. It needs `curl`, `jq`, `pdfseparate` and `pdfunite`, and reads `CLIENT_ID` and `CLIENT_SECRET` from `.env`. It calls action version 1.0.0, while the Mule app uses the version in `config.properties`.
+`assets/scripts/idp-run.sh` sends a single file to IDP without Mule. It needs `curl`, `jq`, `pdfseparate` and `pdfunite`, and reads `CLIENT_ID` and `CLIENT_SECRET` from `.env`. It calls action version 1.0.0, while the Mule app uses the version in `config.properties`.
 
 ```bash
-scripts/idp-run.sh "samples/Internal Docs.pdf"
+assets/scripts/idp-run.sh "assets/samples/Internal Docs.pdf"
 ```

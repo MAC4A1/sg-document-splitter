@@ -55,7 +55,4 @@ output/
 *.p12
 
 # Local scratch files, may contain credentials
-/app.txt
-/notes.txt
-/tmp.json
-/test.png
+assets/local/

@@ -62,7 +62,7 @@ fun yesNo(name) = if (isEmpty(answer(name))) 'unknown' else lower(answer(name) a
 				</parallel-foreach>
 				<set-variable doc:name="Page Results" variableName="results"
 					value="#[output application/java --- payload map $.payload]" />
-				<!-- Same rule as scripts/idp-run.sh: join consecutive pages with the same number, unread pages stay alone -->
+				<!-- Same rule as assets/scripts/idp-run.sh: join consecutive pages with the same number, unread pages stay alone -->
 				<set-variable doc:name="Sales Orders" variableName="orders" value="#[%dw 2.0
 output application/java
 import take from dw::core::Arrays
