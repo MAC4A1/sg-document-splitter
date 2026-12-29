@@ -1,0 +1,195 @@
+{
+  "openapi" : "3.0.1",
+  "info" : {
+    "title" : "IDP - Internal - 1.1.0",
+    "version" : "v1"
+  },
+  "servers" : [ {
+    "url" : "https://idp-rt.eu-central-1.eu1.anypoint.mulesoft.com"
+  } ],
+  "paths" : {
+    "/api/v1/organizations/e4352f2d-9759-4055-930e-8a13244d0f45/actions/b80ef250-50bb-4e55-88e1-4eabc9596c67/versions/1.1.0/executions" : {
+      "post" : {
+        "description" : "Submits an action version document execution",
+        "operationId" : "postDocumentActionExecution",
+        "requestBody" : {
+          "content" : {
+            "multipart/form-data" : {
+              "schema" : { }
+            }
+          }
+        },
+        "responses" : {
+          "201" : {
+            "description" : "Created",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/DocumentExecutionPostResponse"
+                }
+              }
+            }
+          }
+        },
+        "security" : [ {
+          "bearerAuth" : [ ]
+        } ]
+      }
+    },
+    "/api/v1/organizations/e4352f2d-9759-4055-930e-8a13244d0f45/actions/b80ef250-50bb-4e55-88e1-4eabc9596c67/versions/1.1.0/executions/{executionId}" : {
+      "get" : {
+        "description" : "Gets a document execution status",
+        "operationId" : "getDocumentActionExecution",
+        "parameters" : [ {
+          "name" : "executionId",
+          "in" : "path",
+          "required" : true,
+          "schema" : {
+            "type" : "string"
+          }
+        }, {
+          "name" : "valueOnly",
+          "in" : "query",
+          "description" : "Only keep the extracted value of the given field, remove confidenceScore and geometry from the response body",
+          "required" : false,
+          "schema" : {
+            "type" : "boolean",
+            "default" : true
+          }
+        } ],
+        "responses" : {
+          "200" : {
+            "description" : "Success",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/DocumentExecutionGetResponse"
+                }
+              }
+            }
+          }
+        },
+        "security" : [ {
+          "bearerAuth" : [ ]
+        } ]
+      }
+    }
+  },
+  "components" : {
+    "schemas" : {
+      "Page" : {
+        "type" : "object",
+        "properties" : {
+          "page" : {
+            "type" : "string"
+          },
+          "prompts" : {
+            "type" : "object",
+            "properties" : {
+              "Stamp" : {
+                "$ref" : "#/components/schemas/Prompt"
+              },
+              "Signature" : {
+                "$ref" : "#/components/schemas/Prompt"
+              },
+              "SalesOrder" : {
+                "$ref" : "#/components/schemas/Prompt"
+              }
+            }
+          }
+        }
+      },
+      "Field" : {
+        "type" : "object",
+        "properties" : {
+          "confidenceScore" : {
+            "type" : "number"
+          },
+          "geometry" : {
+            "type" : "object",
+            "properties" : {
+              "width" : {
+                "type" : "number"
+              },
+              "top" : {
+                "type" : "number"
+              },
+              "height" : {
+                "type" : "number"
+              },
+              "left" : {
+                "type" : "number"
+              }
+            }
+          },
+          "value" : {
+            "type" : "string"
+          }
+        }
+      },
+      "Prompt" : {
+        "type" : "object",
+        "properties" : {
+          "prompt" : {
+            "type" : "string"
+          },
+          "answer" : {
+            "$ref" : "#/components/schemas/Field"
+          },
+          "source" : {
+            "type" : "string"
+          }
+        }
+      },
+      "DocumentExecutionPostResponse" : {
+        "type" : "object",
+        "properties" : {
+          "status" : {
+            "type" : "string"
+          },
+          "id" : {
+            "type" : "string"
+          },
+          "documentName" : {
+            "type" : "string"
+          }
+        }
+      },
+      "DocumentExecutionGetResponse" : {
+        "type" : "object",
+        "properties" : {
+          "pages" : {
+            "type" : "array",
+            "items" : {
+              "$ref" : "#/components/schemas/Page"
+            }
+          },
+          "id" : {
+            "type" : "string"
+          },
+          "documentName" : {
+            "type" : "string"
+          },
+          "prompts" : {
+            "type" : "object",
+            "properties" : { }
+          },
+          "status" : {
+            "type" : "string"
+          }
+        }
+      }
+    },
+    "securitySchemes" : {
+      "bearerAuth" : {
+        "type" : "oauth2",
+        "flows" : {
+          "clientCredentials" : {
+            "tokenUrl" : "https://eu1.anypoint.mulesoft.com/accounts/api/v2/oauth2/token",
+            "scopes" : { }
+          }
+        }
+      }
+    }
+  }
+}
