@@ -1,5 +1,168 @@
 <?xml version="1.0" encoding="UTF-8"?>
 
-<mule xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
-	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-	xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd"></mule>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns:oauth="http://www.mulesoft.org/schema/mule/oauth" xmlns:java="http://www.mulesoft.org/schema/mule/java" xmlns:file="http://www.mulesoft.org/schema/mule/file" xmlns:sharepoint="http://www.mulesoft.org/schema/mule/sharepoint" xmlns="http://www.mulesoft.org/schema/mule/core"
+	xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/sharepoint http://www.mulesoft.org/schema/mule/sharepoint/current/mule-sharepoint.xsd
+http://www.mulesoft.org/schema/mule/file http://www.mulesoft.org/schema/mule/file/current/mule-file.xsd
+http://www.mulesoft.org/schema/mule/java http://www.mulesoft.org/schema/mule/java/current/mule-java.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/oauth http://www.mulesoft.org/schema/mule/oauth/current/mule-oauth.xsd">
+	<global-property name="idp.dir" value="/home/zaki/sg-idp" />
+	<configuration-properties file="config.properties" doc:name="Settings" />
+	<configuration-properties file="secrets.properties" doc:name="Credentials" />
+	<http:request-config name="IDP_Config" doc:name="Document AI" responseTimeout="60000">
+		<http:request-connection protocol="HTTPS" host="${idp.host}" port="${idp.port}">
+			<http:authentication>
+				<oauth:client-credentials-grant-type clientId="${idpAuth.clientId}" clientSecret="${idpAuth.clientSecret}"
+					tokenUrl="${idp.tokenUrl}" encodeClientCredentialsInBody="true" />
+			</http:authentication>
+		</http:request-connection>
+	</http:request-config>
+	<file:config name="File_Config" doc:name="Local Folders">
+		<file:connection />
+	</file:config>
+	<!-- Local stand-in for SharePoint: drop files or folders into ${idp.dir}/incoming -->
+	<flow name="local-folder-intake-flow">
+		<file:listener doc:name="Incoming Folder" config-ref="File_Config" directory="${idp.dir}/incoming" recursive="true"
+			timeBetweenSizeCheck="2" timeBetweenSizeCheckUnit="SECONDS">
+			<scheduling-strategy>
+				<fixed-frequency frequency="5" timeUnit="SECONDS" />
+			</scheduling-strategy>
+			<file:matcher directories="EXCLUDE" />
+		</file:listener>
+		<set-variable doc:name="Source Path" variableName="sourcePath" value="#[attributes.path]" />
+		<set-variable doc:name="Relative Folder" variableName="subfolder"
+			value="#[%dw 2.0 import substringBeforeLast from dw::core::Strings --- substringBeforeLast(attributes.path, '/') replace (p('idp.dir') ++ '/incoming') with '']" />
+		<choice doc:name="Is PDF">
+			<when expression="#[lower(attributes.fileName) endsWith '.pdf']">
+				<set-variable doc:name="Document Name" variableName="documentName"
+					value="#[%dw 2.0 import substringBeforeLast from dw::core::Strings --- substringBeforeLast(attributes.fileName, '.')]" />
+				<set-variable doc:name="Original Document" variableName="originalPdf" value="#[payload]" />
+				<java:invoke-static doc:name="PDF Pages" class="com.salvogrima.idp.PdfPages" method="split(java.io.InputStream)">
+					<java:args>#[{arg0: payload}]</java:args>
+				</java:invoke-static>
+				<parallel-foreach doc:name="Each Page" maxConcurrency="${idp.maxConcurrency}"
+					collection="#[output application/java --- payload map ((content, index) -> {page: index + 1, content: content})]">
+					<set-variable doc:name="Page Number" variableName="pageNumber" value="#[payload.page]" />
+					<set-payload doc:name="Page Content" value="#[payload.content]" />
+					<flow-ref doc:name="Page Extraction" name="idp-page-extraction-sub-flow" />
+					<set-payload doc:name="Page Result" value="#[%dw 2.0
+output application/java
+var prompts = payload.pages[0].prompts default {}
+fun answer(name) = prompts[name].answer.value default prompts[name].answer default ''
+fun yesNo(name) = if (isEmpty(answer(name))) 'unknown' else lower(answer(name) as String)
+---
+{
+	salesOrder: (answer('SalesOrder') as String scan /SOR[0-9]{8}/)[0][0] default 'UNKNOWN',
+	page: vars.pageNumber,
+	stamp: yesNo('Stamp'),
+	signature: yesNo('Signature')
+}]" />
+				</parallel-foreach>
+				<set-variable doc:name="Page Results" variableName="results"
+					value="#[output application/java --- payload map $.payload]" />
+				<!-- Same rule as scripts/idp-run.sh: join consecutive pages with the same number, unread pages stay alone -->
+				<set-variable doc:name="Sales Orders" variableName="orders" value="#[%dw 2.0
+output application/java
+import take from dw::core::Arrays
+var runs = vars.results reduce ((row, acc = []) ->
+	if (!isEmpty(acc) and row.salesOrder != 'UNKNOWN' and acc[-1].salesOrder == row.salesOrder)
+		take(acc, sizeOf(acc) - 1) ++ [{salesOrder: row.salesOrder, pages: acc[-1].pages ++ [row.page]}]
+	else
+		acc ++ [{salesOrder: row.salesOrder, pages: [row.page]}])
+---
+runs map (run) -> {
+	salesOrder: run.salesOrder,
+	pages: run.pages,
+	name: if (run.salesOrder == 'UNKNOWN') 'UNKNOWN-page-' ++ run.pages[0] ++ '.pdf'
+		else if (sizeOf(runs filter $.salesOrder == run.salesOrder) > 1)
+			run.salesOrder ++ '_p' ++ run.pages[0] ++ '-' ++ run.pages[-1] ++ '.pdf'
+		else run.salesOrder ++ '.pdf'
+}]" />
+				<set-variable doc:name="Output Folder" variableName="outputFolder"
+					value="#[p('idp.dir') ++ '/output' ++ vars.subfolder ++ '/' ++ vars.documentName]" />
+				<foreach doc:name="Each Sales Order" collection="#[vars.orders]">
+					<set-variable doc:name="Order File" variableName="orderFile" value="#[payload.name]" />
+					<java:invoke-static doc:name="Order Pages" class="com.salvogrima.idp.PdfPages"
+						method="extract(java.io.InputStream,java.util.List)">
+						<java:args>#[{arg0: vars.originalPdf, arg1: payload.pages}]</java:args>
+					</java:invoke-static>
+					<file:write doc:name="Order Document" config-ref="File_Config"
+						path="#[vars.outputFolder ++ '/' ++ vars.orderFile]" />
+				</foreach>
+				<file:write doc:name="Stamp and Signature Report" config-ref="File_Config"
+					path="#[vars.outputFolder ++ '/report.csv']">
+					<file:content><![CDATA[#[%dw 2.0
+output application/csv
+---
+vars.results map (row) -> {
+	salesOrder: row.salesOrder,
+	fileName: (vars.orders filter ($.pages contains row.page))[0].name,
+	page: row.page,
+	stamp: row.stamp,
+	signature: row.signature
+}]]]></file:content>
+				</file:write>
+				<logger doc:name="Page Count" level="INFO"
+					message="#[vars.sourcePath ++ ': ' ++ sizeOf(vars.results) ++ ' pages saved in ' ++ vars.outputFolder]" />
+			</when>
+			<otherwise>
+				<logger doc:name="Not a PDF" level="INFO" message="#['Not split: ' ++ vars.sourcePath]" />
+			</otherwise>
+		</choice>
+		<file:move doc:name="To Processed" config-ref="File_Config" sourcePath="#[vars.sourcePath]"
+			targetPath="#[p('idp.dir') ++ '/processed' ++ vars.subfolder]" createParentDirectories="true" overwrite="true" />
+		<error-handler>
+			<on-error-continue doc:name="All Failures" logException="true">
+				<file:move doc:name="To Failed" config-ref="File_Config" sourcePath="#[vars.sourcePath]"
+					targetPath="#[p('idp.dir') ++ '/failed' ++ vars.subfolder]" createParentDirectories="true" overwrite="true" />
+			</on-error-continue>
+		</error-handler>
+	</flow>
+	<sub-flow name="idp-page-extraction-sub-flow">
+		<http:request doc:name="Submit Page" config-ref="IDP_Config" method="POST"
+			path="/api/${idp.apiVersion}/organizations/${idp.organizationId}/actions/${idp.actionId}/versions/${idp.actionVersion}/executions">
+			<http:body><![CDATA[#[%dw 2.0
+output multipart/form-data
+var name = vars.documentName ++ "-page-" ++ vars.pageNumber ++ ".pdf"
+---
+{
+	parts: {
+		file: {
+			headers: {
+				"Content-Disposition": {name: "file", filename: name},
+				"Content-Type": "application/pdf"
+			},
+			content: payload
+		}
+	}
+}]]]></http:body>
+		</http:request>
+		<set-variable doc:name="Execution Id" variableName="executionId" value="#[payload.id]" />
+		<until-successful doc:name="Await Completion" maxRetries="${idp.pollMaxRetries}" millisBetweenRetries="${idp.pollIntervalMillis}">
+			<http:request doc:name="Fetch Result" config-ref="IDP_Config" method="GET"
+				path="/api/${idp.apiVersion}/organizations/${idp.organizationId}/actions/${idp.actionId}/versions/${idp.actionVersion}/executions/{executionId}">
+				<http:uri-params>#[{executionId: vars.executionId}]</http:uri-params>
+				<http:query-params>#[{valueOnly: "true"}]</http:query-params>
+			</http:request>
+			<choice doc:name="Still Running">
+				<when expression="#[['ACKNOWLEDGED', 'IN_PROGRESS', 'RESULTS_PENDING'] contains payload.status]">
+					<raise-error doc:name="Not Ready" type="APP:IDP_PENDING" />
+				</when>
+			</choice>
+		</until-successful>
+		<logger doc:name="Extracted Fields" level="INFO" message="#[output application/json
+---
+{
+	document: vars.documentName,
+	page: vars.pageNumber,
+	extracted: flatten((payload.pages default []) map ((p) -> [(p.prompts default {}) mapObject ((prompt, key) -> {(key): prompt.answer.value default prompt.answer})]))
+}]" />
+		<choice doc:name="Extraction Failed">
+			<when expression="#[payload.status == 'FAILED']">
+				<raise-error doc:name="Report Failure" type="APP:IDP_FAILED" description="#['IDP failed on page ' ++ vars.pageNumber]" />
+			</when>
+		</choice>
+	</sub-flow>
+</mule>
