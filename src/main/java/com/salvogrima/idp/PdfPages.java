@@ -7,8 +7,10 @@ import java.util.ArrayList;
 import java.util.List;
 
 import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.multipdf.Splitter;
 import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
 
 public final class PdfPages {
 
@@ -39,7 +41,11 @@ public final class PdfPages {
 	public static byte[] extract(InputStream pdf, List<Integer> pageNumbers) throws IOException {
 		try (PDDocument source = Loader.loadPDF(pdf.readAllBytes()); PDDocument target = new PDDocument()) {
 			for (Integer pageNumber : pageNumbers) {
-				target.importPage(source.getPage(pageNumber - 1));
+				PDPage page = source.getPage(pageNumber - 1);
+				PDPage imported = target.importPage(page);
+				if (page.getResources() != null && !imported.getCOSObject().containsKey(COSName.RESOURCES)) {
+					imported.setResources(page.getResources());
+				}
 			}
 			ByteArrayOutputStream out = new ByteArrayOutputStream();
 			target.save(out);
