@@ -11,7 +11,8 @@
     <Appenders>
         <RollingFile name="file" fileName="${sys:mule.home}${sys:file.separator}logs${sys:file.separator}sg-idp-document-processing.log"
                  filePattern="${sys:mule.home}${sys:file.separator}logs${sys:file.separator}sg-idp-document-processing-%i.log">
-            <PatternLayout pattern="%-5p %d [%t] [processor: %X{processorPath}; event: %X{correlationId}] %c: %m%n"/>
+            <!-- SharePoint download links carry a temporary access token, which is masked -->
+            <PatternLayout pattern="%replace{%-5p %d [%t] [processor: %X{processorPath}; event: %X{correlationId}] %c: %m%n%throwable}{tempauth=[^&amp;\s'&quot;]+}{tempauth=***}"/>
             <SizeBasedTriggeringPolicy size="10 MB"/>
             <DefaultRolloverStrategy max="10"/>
         </RollingFile>
@@ -22,10 +23,18 @@
         <!--AsyncLogger name="org.mule.service.http.impl.service.HttpMessageLogger" level="DEBUG"/-->
         <AsyncLogger name="org.mule.service.http" level="WARN"/>
         <AsyncLogger name="org.mule.extension.http" level="WARN"/>
+        <!-- Warns that a GET has no body, on every poll -->
+        <AsyncLogger name="org.mule.extension.http.internal.request.HttpRequestFactory" level="ERROR"/>
 
         <!-- Mule logger -->
         <AsyncLogger name="org.mule.runtime.core.internal.processor.LoggerMessageProcessor" level="INFO"/>
         <AsyncLogger name="org.mule.service.http.netty.impl.server.util.DefaultRequestMatcherRegistry" level="INFO"/>
+
+        <!-- Application logging: intake, IDP and SharePoint -->
+        <AsyncLogger name="com.salvogrima" level="INFO"/>
+
+        <!-- Logs every poll of a pending IDP result as an error; final failures are logged by the flows -->
+        <AsyncLogger name="org.mule.runtime.core.internal.routing.UntilSuccessfulRouter" level="OFF"/>
 
         <AsyncRoot level="INFO">
             <AppenderRef ref="file"/>

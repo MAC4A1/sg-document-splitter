@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns:oauth="http://www.mulesoft.org/schema/mule/oauth" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/oauth http://www.mulesoft.org/schema/mule/oauth/current/mule-oauth.xsd">
+	<configuration-properties file="config.properties" doc:name="Settings" />
+	<configuration-properties file="secrets.properties" doc:name="Credentials" />
+
+	<http:request-config name="IDP_Config" doc:name="Document AI" responseTimeout="${http.timeoutMillis}">
+		<http:request-connection protocol="${idp.protocol}" host="${idp.host}" port="${idp.port}">
+			<http:authentication>
+				<oauth:client-credentials-grant-type clientId="${idpAuth.clientId}" clientSecret="${idpAuth.clientSecret}"
+					tokenUrl="${idp.tokenUrl}" encodeClientCredentialsInBody="true" />
+			</http:authentication>
+		</http:request-connection>
+	</http:request-config>
+
+	<http:request-config name="Graph_Config" doc:name="Microsoft Graph" responseTimeout="${http.timeoutMillis}">
+		<http:request-connection protocol="HTTPS" host="graph.microsoft.com" port="443">
+			<http:authentication>
+				<oauth:client-credentials-grant-type clientId="${sharepoint.clientId}" clientSecret="${sharepoint.clientSecret}"
+					tokenUrl="${sharepoint.tokenUrl}" scopes="https://graph.microsoft.com/.default"
+					encodeClientCredentialsInBody="true" />
+			</http:authentication>
+		</http:request-connection>
+	</http:request-config>
+</mule>

@@ -1,0 +1,169 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+	<sub-flow name="sharepoint-prepare-folders-sub-flow">
+		<set-variable doc:name="Folder Names" variableName="folderNames" value="#[output application/java --- {
+	incoming: p('sharepoint.folder.incoming'),
+	processing: p('sharepoint.folder.processing'),
+	results: p('sharepoint.folder.results'),
+	originals: p('sharepoint.folder.originals'),
+	errors: p('sharepoint.folder.errors')
+}]" />
+		<until-successful doc:name="Library Retry" maxRetries="${graph.retries}" millisBetweenRetries="${graph.retryMillis}">
+<http:request doc:name="Library Contents" config-ref="Graph_Config" method="GET" path="/v1.0/sites/${sharepoint.siteId}/drive/root/children"><http:query-params><![CDATA[#[{'\$top': '999'}]]]></http:query-params></http:request>
+</until-successful>
+		<set-variable doc:name="Missing Folders" variableName="missing" value="#[output application/java --- valuesOf(vars.folderNames) filter (name) -> !((payload.value.name default [] map lower($)) contains lower(name))]" />
+		<choice doc:name="Folders Missing">
+			<when expression="#[!isEmpty(vars.missing)]">
+				<foreach doc:name="Each Missing Folder" collection="#[vars.missing]">
+					<logger doc:name="Creating Folder" level="INFO" category="com.salvogrima.intake" message="#[output text/plain --- 'Creating SharePoint folder ' ++ payload]" />
+					<http:request doc:name="New Folder" config-ref="Graph_Config" method="POST" path="/v1.0/sites/${sharepoint.siteId}/drive/root/children"><http:body><![CDATA[#[output application/json --- {name: payload, folder: {}, '@microsoft.graph.conflictBehavior': 'fail'}]]]></http:body></http:request>
+				</foreach>
+				<http:request doc:name="Updated Contents" config-ref="Graph_Config" method="GET" path="/v1.0/sites/${sharepoint.siteId}/drive/root/children"><http:query-params><![CDATA[#[{'\$top': '999'}]]]></http:query-params></http:request>
+			</when>
+		</choice>
+		<set-variable doc:name="Folder Ids" variableName="folders" value="#[%dw 2.0
+output application/java
+var items = payload.value
+---
+vars.folderNames mapObject ((name, key) -> {(key): (items filter lower($.name) == lower(name))[0].id})]" />
+	</sub-flow>
+
+	<sub-flow name="sharepoint-list-uploads-sub-flow">
+		<!-- Only one poll runs at a time, so anything still in Processing was left by an interrupted run -->
+		<until-successful doc:name="Interrupted Retry" maxRetries="${graph.retries}" millisBetweenRetries="${graph.retryMillis}">
+<http:request doc:name="Interrupted Uploads" config-ref="Graph_Config" method="GET" path="/v1.0/sites/${sharepoint.siteId}/drive/items/{id}/children"><http:uri-params><![CDATA[#[{id: vars.folders.processing}]]]></http:uri-params></http:request>
+</until-successful>
+		<foreach doc:name="Each Leftover" collection="#[output application/java --- payload.value filter $.file != null map {id: $.id, name: $.name}]">
+			<set-variable doc:name="Leftover" variableName="leftover" value="#[payload]" />
+			<logger doc:name="Leftover Warning" level="WARN" category="com.salvogrima.intake"
+				message="#[output text/plain --- vars.leftover.name ++ ' was interrupted during an earlier run, moving it to Errors']" />
+			<until-successful doc:name="Leftover Move Retry" maxRetries="${graph.retries}" millisBetweenRetries="${graph.retryMillis}">
+				<http:request doc:name="Move Leftover" config-ref="Graph_Config" method="PATCH" path="/v1.0/sites/${sharepoint.siteId}/drive/items/{id}" target="moved">
+					<http:body><![CDATA[#[output application/json --- {parentReference: {id: vars.folders.errors}}]]]></http:body>
+					<http:uri-params><![CDATA[#[{id: vars.leftover.id}]]]></http:uri-params>
+				</http:request>
+			</until-successful>
+			<until-successful doc:name="Leftover Note Retry" maxRetries="${graph.retries}" millisBetweenRetries="${graph.retryMillis}">
+				<http:request doc:name="Leftover Note" config-ref="Graph_Config" method="PUT" path="/v1.0/sites/${sharepoint.siteId}/drive/root:/{errors}/{file}:/content">
+					<http:body><![CDATA[#[output text/plain --- 'Processing of ' ++ vars.leftover.name ++ ' was interrupted before it finished. Check Results for partial output, then move the file back to Incoming to run it again.']]]></http:body>
+					<http:headers><![CDATA[#[{'Content-Type': 'text/plain'}]]]></http:headers>
+					<http:uri-params><![CDATA[#[%dw 2.0
+import encodeURIComponent from dw::core::URL
+---
+{errors: vars.folderNames.errors, file: encodeURIComponent(vars.leftover.name ++ '.interrupted.txt')}]]]></http:uri-params>
+				</http:request>
+			</until-successful>
+		</foreach>
+		<until-successful doc:name="Incoming Retry" maxRetries="${graph.retries}" millisBetweenRetries="${graph.retryMillis}">
+<http:request doc:name="Incoming Items" config-ref="Graph_Config" method="GET" path="/v1.0/sites/${sharepoint.siteId}/drive/items/{id}/children"><http:uri-params><![CDATA[#[{id: vars.folders.incoming}]]]></http:uri-params><http:query-params><![CDATA[#[{'\$top': '999'}]]]></http:query-params></http:request>
+</until-successful>
+		<set-variable doc:name="Top Level Files" variableName="topFiles" value="#[output application/java --- payload.value filter $.file != null map {id: $.id, name: $.name, size: $.size, eTag: $.eTag, folder: ''}]" />
+		<!-- One level of subfolders, so a whole folder can be dropped in -->
+		<parallel-foreach doc:name="Each Subfolder" maxConcurrency="${sharepoint.maxConcurrency}"
+			collection="#[output application/java --- payload.value filter ($.folder.childCount default 0) > 0 map {id: $.id, name: $.name}]">
+			<set-variable doc:name="Subfolder Name" variableName="folderName" value="#[payload.name]" />
+			<until-successful doc:name="Folder Retry" maxRetries="${graph.retries}" millisBetweenRetries="${graph.retryMillis}">
+<http:request doc:name="Folder Items" config-ref="Graph_Config" method="GET" path="/v1.0/sites/${sharepoint.siteId}/drive/items/{id}/children"><http:uri-params><![CDATA[#[{id: payload.id}]]]></http:uri-params><http:query-params><![CDATA[#[{'\$top': '999'}]]]></http:query-params></http:request>
+</until-successful>
+			<set-payload doc:name="Folder Files" value="#[output application/java --- payload.value filter $.file != null map {id: $.id, name: $.name, size: $.size, eTag: $.eTag, folder: vars.folderName}]" />
+		</parallel-foreach>
+		<set-variable doc:name="Upload Queue" variableName="uploads" value="#[output application/java --- vars.topFiles ++ flatten(payload..payload default [])]" />
+	</sub-flow>
+
+	<sub-flow name="sharepoint-claim-sub-flow">
+		<!-- Moving out of Incoming first means an upload is never picked up twice -->
+		<until-successful doc:name="Move To Processing Retry" maxRetries="${graph.retries}" millisBetweenRetries="${graph.retryMillis}">
+<http:request doc:name="Move To Processing" config-ref="Graph_Config" method="PATCH" path="/v1.0/sites/${sharepoint.siteId}/drive/items/{id}" target="moved"><http:body><![CDATA[#[output application/json --- {parentReference: {id: vars.folders.processing}, name: vars.storedName}]]]></http:body><http:headers><![CDATA[#[{'If-Match': vars.upload.eTag}]]]></http:headers><http:uri-params><![CDATA[#[{id: vars.upload.id}]]]></http:uri-params></http:request>
+</until-successful>
+		<set-variable doc:name="Claimed" variableName="claimed" value="#[true]" />
+	</sub-flow>
+
+	<sub-flow name="sharepoint-download-sub-flow">
+		<until-successful doc:name="Link Retry" maxRetries="${graph.retries}" millisBetweenRetries="${graph.retryMillis}">
+<http:request doc:name="Download Link" config-ref="Graph_Config" method="GET" path="/v1.0/sites/${sharepoint.siteId}/drive/items/{id}"><http:uri-params><![CDATA[#[{id: vars.upload.id}]]]></http:uri-params></http:request>
+</until-successful>
+		<set-variable doc:name="Download Url" variableName="downloadUrl" value="#[output application/java --- payload.'@microsoft.graph.downloadUrl']" />
+		<!-- The link is pre-authorised, so no token is sent with it -->
+		<until-successful doc:name="Download Retry" maxRetries="${graph.retries}" millisBetweenRetries="${graph.retryMillis}">
+<http:request doc:name="File Content" method="GET" url="#[vars.downloadUrl]" responseTimeout="${http.timeoutMillis}" outputMimeType="application/octet-stream" />
+</until-successful>
+		<set-payload doc:name="File Bytes" value="#[output application/java --- payload as Binary]" />
+	</sub-flow>
+
+	<sub-flow name="sharepoint-upload-order-sub-flow">
+		<until-successful doc:name="Order Retry" maxRetries="${graph.retries}" millisBetweenRetries="${graph.retryMillis}">
+<http:request doc:name="Upload Order" config-ref="Graph_Config" method="PUT" path="/v1.0/sites/${sharepoint.siteId}/drive/root:/{results}/{run}/{outcome}/{file}:/content" target="uploaded"><http:headers><![CDATA[#[{'Content-Type': 'application/pdf'}]]]></http:headers><http:uri-params><![CDATA[#[%dw 2.0
+import encodeURIComponent from dw::core::URL
+---
+{results: vars.folderNames.results, run: encodeURIComponent(vars.runName), outcome: vars.order.outcome, file: encodeURIComponent(vars.order.fileName)}]]]></http:uri-params></http:request>
+</until-successful>
+		<logger doc:name="Order Saved" level="INFO" category="com.salvogrima.intake"
+			message="#[output text/plain --- vars.runName ++ ': ' ++ vars.order.fileName ++ ' (pages ' ++ (vars.order.pages joinBy ',') ++ ') saved to ' ++ vars.order.outcome]" />
+	</sub-flow>
+
+	<sub-flow name="sharepoint-upload-report-sub-flow">
+		<set-payload doc:name="Report Rows" value="#[%dw 2.0
+output application/csv
+fun note(row) = [
+	('sales order number not read') if (row.salesOrder == 'UNKNOWN'),
+	('stamp not found') if (row.stamp != 'yes'),
+	('signature not found') if (row.signature != 'yes'),
+	('page not read because of an IDP error') if (row.status == 'ERROR'),
+	('needs manual validation') if (row.status != 'SUCCEEDED' and row.status != 'ERROR')
+] joinBy '; '
+---
+flatten(vars.orders map (order) -> vars.pages filter (order.pages contains $.page) map (row) -> {
+	salesOrder: row.salesOrder,
+	fileName: order.fileName,
+	result: order.outcome,
+	page: row.page,
+	stamp: row.stamp,
+	signature: row.signature,
+	idpStatus: row.status,
+	note: note(row)
+})]" />
+		<until-successful doc:name="Report Retry" maxRetries="${graph.retries}" millisBetweenRetries="${graph.retryMillis}">
+<http:request doc:name="Upload Report" config-ref="Graph_Config" method="PUT" path="/v1.0/sites/${sharepoint.siteId}/drive/root:/{results}/{run}/report.csv:/content" target="uploaded"><http:headers><![CDATA[#[{'Content-Type': 'text/csv'}]]]></http:headers><http:uri-params><![CDATA[#[%dw 2.0
+import encodeURIComponent from dw::core::URL
+---
+{results: vars.folderNames.results, run: encodeURIComponent(vars.runName)}]]]></http:uri-params></http:request>
+</until-successful>
+	</sub-flow>
+
+	<sub-flow name="sharepoint-archive-sub-flow">
+		<until-successful doc:name="Move To Originals Retry" maxRetries="${graph.retries}" millisBetweenRetries="${graph.retryMillis}">
+<http:request doc:name="Move To Originals" config-ref="Graph_Config" method="PATCH" path="/v1.0/sites/${sharepoint.siteId}/drive/items/{id}" target="moved"><http:body><![CDATA[#[output application/json --- {parentReference: {id: vars.folders.originals}, name: vars.storedName}]]]></http:body><http:uri-params><![CDATA[#[{id: vars.upload.id}]]]></http:uri-params></http:request>
+</until-successful>
+	</sub-flow>
+
+	<sub-flow name="sharepoint-set-aside-sub-flow">
+		<set-variable doc:name="Failure Reason" variableName="reason"
+			value="#[(error.errorType.namespace ++ ':' ++ error.errorType.identifier) ++ ': ' ++ error.description]" />
+		<logger doc:name="Upload Error" level="ERROR" category="com.salvogrima.intake"
+			message="#[output text/plain --- vars.upload.folder ++ '/' ++ vars.upload.name ++ ' failed (' ++ vars.runName ++ '). ' ++ vars.reason]" />
+		<choice doc:name="Was Claimed">
+			<when expression="#[vars.claimed]">
+				<try doc:name="Keep For Retry">
+					<until-successful doc:name="Move To Errors Retry" maxRetries="${graph.retries}" millisBetweenRetries="${graph.retryMillis}">
+<http:request doc:name="Move To Errors" config-ref="Graph_Config" method="PATCH" path="/v1.0/sites/${sharepoint.siteId}/drive/items/{id}" target="moved"><http:body><![CDATA[#[output application/json --- {parentReference: {id: vars.folders.errors}, name: vars.storedName}]]]></http:body><http:uri-params><![CDATA[#[{id: vars.upload.id}]]]></http:uri-params></http:request>
+</until-successful>
+					<set-payload doc:name="Error Note" value="#[output text/plain --- 'File: ' ++ vars.upload.name ++ '\nTime: ' ++ (now() as String {format: 'yyyy-MM-dd HH:mm:ss'}) ++ '\nReason: ' ++ vars.reason ++ '\n\nTo try again, move the file back to Incoming.']" />
+					<until-successful doc:name="Note Retry" maxRetries="${graph.retries}" millisBetweenRetries="${graph.retryMillis}">
+<http:request doc:name="Upload Note" config-ref="Graph_Config" method="PUT" path="/v1.0/sites/${sharepoint.siteId}/drive/root:/{errors}/{file}:/content"><http:headers><![CDATA[#[{'Content-Type': 'text/plain'}]]]></http:headers><http:uri-params><![CDATA[#[%dw 2.0
+import encodeURIComponent from dw::core::URL
+---
+{errors: vars.folderNames.errors, file: encodeURIComponent(vars.runName ++ '.error.txt')}]]]></http:uri-params></http:request>
+</until-successful>
+					<error-handler>
+						<on-error-continue doc:name="Could Not Set Aside" logException="true">
+							<logger doc:name="Stranded Upload" level="ERROR" category="com.salvogrima.intake" message="#[output text/plain --- 'Could not move ' ++ vars.storedName ++ ' to Errors; it may still be in Processing']" />
+						</on-error-continue>
+					</error-handler>
+				</try>
+			</when>
+		</choice>
+	</sub-flow>
+</mule>

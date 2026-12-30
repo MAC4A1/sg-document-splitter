@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+	<sub-flow name="idp-read-page-sub-flow">
+		<set-variable doc:name="Page Number" variableName="pageNumber" value="#[payload.page]" />
+		<set-variable doc:name="Page Start" variableName="pageStartedAt" value="#[now()]" />
+		<set-payload doc:name="Page Content" value="#[payload.content]" />
+		<try doc:name="One Page">
+			<!-- Not retried: a repeated submit would be charged twice -->
+			<http:request doc:name="Submit Page" config-ref="IDP_Config" method="POST" path="/api/${idp.apiVersion}/organizations/${idp.organizationId}/actions/${idp.actionId}/versions/${idp.actionVersion}/executions">
+				<http:body><![CDATA[#[%dw 2.0
+output multipart/form-data
+---
+{
+	parts: {
+		file: {
+			headers: {
+				"Content-Disposition": {name: "file", filename: "page-" ++ vars.pageNumber ++ ".pdf"},
+				"Content-Type": "application/pdf"
+			},
+			content: payload
+		}
+	}
+}]]]></http:body>
+			</http:request>
+			<set-variable doc:name="Execution Id" variableName="executionId" value="#[output application/java --- payload.id]" />
+			<logger doc:name="Page Submitted" level="INFO" category="com.salvogrima.intake"
+				message="#[output text/plain --- vars.runName ++ ' page ' ++ vars.pageNumber ++ ': IDP execution ' ++ vars.executionId]" />
+			<until-successful doc:name="Await Completion" maxRetries="${idp.pollMaxRetries}" millisBetweenRetries="${idp.pollIntervalMillis}">
+				<http:request doc:name="Fetch Result" config-ref="IDP_Config" method="GET" path="/api/${idp.apiVersion}/organizations/${idp.organizationId}/actions/${idp.actionId}/versions/${idp.actionVersion}/executions/{executionId}">
+					<http:uri-params><![CDATA[#[{executionId: vars.executionId}]]]></http:uri-params>
+					<http:query-params><![CDATA[#[{valueOnly: "true"}]]]></http:query-params>
+				</http:request>
+				<choice doc:name="Still Running">
+					<when expression="#[['ACKNOWLEDGED', 'IN_PROGRESS', 'RESULTS_PENDING'] contains payload.status]">
+						<raise-error doc:name="Not Ready" type="APP:IDP_PENDING" description="IDP has not finished" />
+					</when>
+				</choice>
+			</until-successful>
+			<choice doc:name="IDP Failed">
+				<when expression="#[payload.status == 'FAILED']">
+					<raise-error doc:name="Report Failure" type="APP:IDP_FAILED" description="IDP could not process the page" />
+				</when>
+			</choice>
+			<set-payload doc:name="Page Result" value="#[%dw 2.0
+output application/java
+var prompts = payload.pages[0].prompts default {}
+fun answer(name) = prompts[name].answer.value default prompts[name].answer default ''
+fun yesNo(name) = if (isEmpty(answer(name))) 'unknown' else lower(answer(name) as String)
+---
+{
+	page: vars.pageNumber,
+	salesOrder: (answer('SalesOrder') as String scan /SOR[0-9]{8}/)[0][0] default 'UNKNOWN',
+	stamp: yesNo('Stamp'),
+	signature: yesNo('Signature'),
+	status: payload.status
+}]" />
+			<logger doc:name="Page Read" level="INFO" category="com.salvogrima.intake" message="#[%dw 2.0
+output text/plain
+var millis = now() as Number {unit: 'milliseconds'} - vars.pageStartedAt as Number {unit: 'milliseconds'}
+---
+vars.runName ++ ' page ' ++ vars.pageNumber ++ ': ' ++ payload.salesOrder ++ ', stamp ' ++ payload.stamp ++ ', signature ' ++ payload.signature ++ ', ' ++ payload.status ++ ', ' ++ millis ++ 'ms']" />
+			<error-handler>
+				<on-error-continue doc:name="Page Failed" logException="false">
+					<logger doc:name="Page Error" level="ERROR" category="com.salvogrima.intake"
+						message="#[output text/plain --- vars.runName ++ ' page ' ++ vars.pageNumber ++ ' failed (IDP execution ' ++ (vars.executionId default 'not created') ++ '): ' ++ error.errorType.identifier ++ ': ' ++ error.description]" />
+					<set-payload doc:name="Unread Page" value="#[output application/java --- {page: vars.pageNumber, salesOrder: 'UNKNOWN', stamp: 'unknown', signature: 'unknown', status: 'ERROR'}]" />
+				</on-error-continue>
+			</error-handler>
+		</try>
+	</sub-flow>
+</mule>

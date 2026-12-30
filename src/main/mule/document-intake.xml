@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<mule xmlns:java="http://www.mulesoft.org/schema/mule/java" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/java http://www.mulesoft.org/schema/mule/java/current/mule-java.xsd">
+	<!-- One poll at a time: a slow run is never overlapped by the next one -->
+	<flow name="document-intake-flow" maxConcurrency="1">
+		<scheduler doc:name="Check Incoming" disallowConcurrentExecution="true">
+			<scheduling-strategy>
+				<fixed-frequency frequency="${sharepoint.pollSeconds}" timeUnit="SECONDS" />
+			</scheduling-strategy>
+		</scheduler>
+		<flow-ref doc:name="Library Folders" name="sharepoint-prepare-folders-sub-flow" />
+		<flow-ref doc:name="Waiting Uploads" name="sharepoint-list-uploads-sub-flow" />
+		<foreach doc:name="Each Upload" collection="#[vars.uploads]">
+			<set-variable doc:name="Upload" variableName="upload" value="#[payload]" />
+			<set-variable doc:name="Not Yet Claimed" variableName="claimed" value="#[false]" />
+			<set-variable doc:name="Start Time" variableName="startedAt" value="#[now()]" />
+			<!-- A failure is contained to its own upload -->
+			<try doc:name="One Upload">
+				<flow-ref doc:name="Process Upload" name="process-upload-sub-flow" />
+				<error-handler>
+					<on-error-continue doc:name="Upload Failed" logException="true">
+						<flow-ref doc:name="Set Aside" name="sharepoint-set-aside-sub-flow" />
+					</on-error-continue>
+				</error-handler>
+			</try>
+		</foreach>
+		<error-handler>
+			<on-error-continue doc:name="Poll Failed" logException="true">
+				<logger doc:name="Poll Error" level="ERROR" category="com.salvogrima.intake"
+					message="#[output text/plain --- 'Poll failed, will try again on the next run. ' ++ error.errorType.identifier ++ ': ' ++ error.description]" />
+			</on-error-continue>
+		</error-handler>
+	</flow>
+
+	<sub-flow name="process-upload-sub-flow">
+		<set-variable doc:name="Run Name" variableName="runName" value="#[%dw 2.0
+output application/java
+import substringBeforeLast from dw::core::Strings
+var name = vars.upload.name
+var stem = if (name contains '.') substringBeforeLast(name, '.') else name
+/* a file moved back for a retry keeps one timestamp, not two */
+/* SharePoint keeps an encoded percent sign literally in folder names */
+var base = (stem replace '%' with '_') replace / \(\d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}\)$/ with ''
+---
+(if (isEmpty(vars.upload.folder)) '' else vars.upload.folder ++ ' - ') ++ base ++ ' (' ++ ((vars.startedAt >> p('app.timezone')) as String {format: 'yyyy-MM-dd HH.mm.ss'}) ++ ')']" />
+		<set-variable doc:name="Stored Name" variableName="storedName" value="#[%dw 2.0
+output application/java
+var parts = vars.upload.name splitBy '.'
+---
+vars.runName ++ (if (sizeOf(parts) > 1) '.' ++ lower(parts[-1]) else '')]" />
+		<logger doc:name="Upload Found" level="INFO" category="com.salvogrima.intake"
+			message="#[output text/plain --- 'Processing ' ++ vars.upload.folder ++ '/' ++ vars.upload.name ++ ' (' ++ vars.upload.size ++ ' bytes) as ' ++ vars.runName]" />
+		<flow-ref doc:name="Claim Upload" name="sharepoint-claim-sub-flow" />
+		<choice doc:name="Is Not PDF">
+			<when expression="#[not (lower(vars.upload.name) endsWith '.pdf')]">
+				<raise-error doc:name="Reject File" type="APP:NOT_A_PDF" description="Only PDF files can be processed" />
+			</when>
+		</choice>
+		<flow-ref doc:name="Download Upload" name="sharepoint-download-sub-flow" />
+		<set-variable doc:name="Original Document" variableName="originalPdf" value="#[payload]" />
+		<java:invoke-static doc:name="PDF Pages" class="com.salvogrima.idp.PdfPages" method="split(java.io.InputStream)">
+			<java:args>#[{arg0: payload}]</java:args>
+		</java:invoke-static>
+		<logger doc:name="Page Count" level="INFO" category="com.salvogrima.intake" message="#[output text/plain --- vars.runName ++ ': ' ++ sizeOf(payload) ++ ' pages']" />
+
+		<parallel-foreach doc:name="Each Page" maxConcurrency="${idp.maxConcurrency}"
+			collection="#[output application/java --- payload map ((content, index) -> {page: index + 1, content: content})]">
+			<flow-ref doc:name="Read Page" name="idp-read-page-sub-flow" />
+		</parallel-foreach>
+		<set-variable doc:name="Page Results" variableName="pages" value="#[output application/java --- payload map $.payload]" />
+
+		<choice doc:name="Nothing Was Read">
+			<when expression="#[isEmpty(vars.pages filter $.status != 'ERROR')]">
+				<raise-error doc:name="IDP Unavailable" type="APP:IDP_UNAVAILABLE" description="IDP could not read any page" />
+			</when>
+		</choice>
+		<!-- Consecutive pages with the same number form one order; unread pages stay alone.
+		     Failed: a confirmed page lacks a stamp or signature. Review: IDP asks for a person. -->
+		<set-variable doc:name="Sales Orders" variableName="orders" value="#[%dw 2.0
+output application/java
+import take from dw::core::Arrays
+var runs = vars.pages reduce ((row, acc = []) ->
+	if (!isEmpty(acc) and row.salesOrder != 'UNKNOWN' and acc[-1][0].salesOrder == row.salesOrder)
+		take(acc, sizeOf(acc) - 1) ++ [acc[-1] ++ [row]]
+	else
+		acc ++ [[row]])
+fun missing(row) = row.stamp != 'yes' or row.signature != 'yes'
+---
+runs map (rows) -> do {
+	var salesOrder = rows[0].salesOrder
+	var repeated = sizeOf(runs filter $[0].salesOrder == salesOrder) > 1
+	---
+	{
+		salesOrder: salesOrder,
+		pages: rows.page,
+		fileName: if (salesOrder == 'UNKNOWN') 'UNKNOWN-page-' ++ rows[0].page ++ '.pdf'
+			else if (repeated) salesOrder ++ '_p' ++ rows[0].page ++ '-' ++ rows[-1].page ++ '.pdf'
+			else salesOrder ++ '.pdf',
+		outcome: if (salesOrder == 'UNKNOWN') 'Review'
+			else if (!isEmpty(rows filter ($.status == 'SUCCEEDED' and missing($)))) 'Failed'
+			else if (!isEmpty(rows filter $.status != 'SUCCEEDED')) 'Review'
+			else 'Passed'
+	}
+}]" />
+		<parallel-foreach doc:name="Each Sales Order" collection="#[vars.orders]" maxConcurrency="${sharepoint.maxConcurrency}">
+			<set-variable doc:name="Sales Order" variableName="order" value="#[payload]" />
+			<java:invoke-static doc:name="Order Pages" class="com.salvogrima.idp.PdfPages" method="extract(java.io.InputStream,java.util.List)">
+				<java:args>#[{arg0: vars.originalPdf, arg1: vars.order.pages}]</java:args>
+			</java:invoke-static>
+			<flow-ref doc:name="Save Order" name="sharepoint-upload-order-sub-flow" />
+		</parallel-foreach>
+		<flow-ref doc:name="Save Report" name="sharepoint-upload-report-sub-flow" />
+		<flow-ref doc:name="Archive Upload" name="sharepoint-archive-sub-flow" />
+		<logger doc:name="Upload Finished" level="INFO" category="com.salvogrima.intake" message="#[%dw 2.0
+output text/plain
+var seconds = (now() as Number {unit: 'milliseconds'} - vars.startedAt as Number {unit: 'milliseconds'}) / 1000
+fun count(outcome) = sizeOf(vars.orders filter $.outcome == outcome)
+---
+'Finished ' ++ vars.runName ++ ' in ' ++ round(seconds) ++ 's: ' ++ sizeOf(vars.pages) ++ ' pages, ' ++ sizeOf(vars.orders) ++ ' orders, ' ++ count('Passed') ++ ' passed, ' ++ count('Failed') ++ ' failed, ' ++ count('Review') ++ ' to review']" />
+	</sub-flow>
+</mule>
